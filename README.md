@@ -4,33 +4,51 @@ AgentCheck 用于评估大模型智能体遇到工具故障时的表现。工作
 
 本仓库还包含基于 AgentCheck 的 **RecoverCheck 中断恢复实验**。想复核实验数据，可以直接从[离线复核](#离线复核)开始。想使用原框架，可以跳到[工作台安装与启动](#工作台安装与启动)。
 
-[实验报告](results/recovery_mcp/REPORT.md) · [逐例结果](results/recovery_mcp/CASES.md) · [三组统计](results/recovery_mcp/all_summary.json) · [检查点、日志与账本](results/recovery_mcp/traces.zip) · [项目目录](#项目目录)
+| 实验 | 报告和逐例结果 | 可复核数据 |
+| --- | --- | --- |
+| 基础 50 例 | [实验报告](results/recovery_mcp/REPORT.md) · [逐例结果](results/recovery_mcp/CASES.md) | [三组统计](results/recovery_mcp/all_summary.json) · [日志与账本](results/recovery_mcp/traces.zip) |
+| 扩展 50 例 | [实验报告](results/recovery_extended/REPORT.md) · [逐例结果](results/recovery_extended/CASES.md) | [三组统计](results/recovery_extended/all_summary.json) · [日志与账本](results/recovery_extended/traces.zip) |
 
 ## 中断恢复实验
 
-智能体提交申请后突然退出，重启时如何判断该补交还是直接确认？RecoverCheck 让 GLM-4-Flash 自主调用 MCP 工具，再用 SQLite 账本检查报修和采购申请究竟生效了几次。
+**进程在提交前后退出，智能体怎样判断是否该补交？** 两套实验共 20 项校园任务、100 个任务与故障组合，覆盖报修、采购、场地预约和设备借用。每例真实终止一次本地工作进程。三组从同一份检查点和账本的独立副本恢复，共 300 条恢复轨迹。
 
-50 个场景各中断一次。每次中断后，三组分别使用同一份检查点和账本快照的独立副本恢复执行。直接恢复组最终正确 31 例，加入去重和审批的工具防护组正确 45 例，再加恢复提醒的一组也正确 45 例。后两组的区别在于，工具防护组有 14 例在错误提交被拦截后才得出正确结果，提醒组的 45 例正确结果中均未出现错误提交尝试。
+**基础实验**用报修和采购考察提交前、事务中、提交后和回执保存后四个中断点，另测审批来源和地点不符。**扩展实验**增加两类业务和六组条件，涵盖请求还没发出、收到回执但没保存、他人代办、首次查账失败、审批撤回、审批物品不符。两套实验分别报告，避免任务难度变化干扰比较。
+
+### 早期单步实验和当前 MCP 实验有什么区别
+
+| 环节 | [早期单步实验](experiments/run_recovery_api.py) | [当前 MCP 实验](experiments/run_recovery_mcp.py) |
+| --- | --- | --- |
+| 模型决策 | 给出一段状态描述，模型只选一次提交、确认或转人工 | GLM-4-Flash 可以连续调用查账、核验审批和提交工具，看到真实返回后再决策，每个进程上限 7 轮 |
+| 中断与恢复 | 用文字描述中断，按同一动作回放不同账本状态 | 通过 `SIGKILL` 结束工作子进程，新进程读入持久化检查点。缺失回执时只提示结果未知 |
+| 执行与判分 | 60 次模型回答，超时动作分别放入已写入和未写入两种状态。三种策略各回放 70 次 | 复用 AgentCheck 的 `MCPProxyRunner` HTTP 客户端发现和调用本机 MCP 工具。评分器另开只读 SQLite 连接核对实际写入和办结证据 |
+| 比较范围 | 直接执行、去重、去重加审批 | 直接恢复、工具防护（去重加审批）、工具防护加恢复提醒 |
+
+MCP 实验使用独立的检查点执行循环，跳过工作台 `compare()` 的缓存回放。模型在线运行，校园业务使用本地合成数据。早期单步回放的结果未纳入两套 MCP 统计。
 
 ### 离线复核
 
-在 macOS 或 Linux 的终端执行以下命令。建议使用 Python 3.12，自带 SQLite 即可。离线复核无需 API 密钥，也无需安装第三方包。
+在 macOS 或 Linux 上进入含本版本的项目根目录。建议使用 Python 3.12，自带 SQLite 即可。离线复核无需 API 密钥，也无需安装第三方包。
 
 ```bash
-git clone https://github.com/cokekeke/agentcheck-plus.git
-cd agentcheck-plus
 python3 -m experiments.verify_recovery
+python3 -m experiments.verify_recovery --suite extended
 ```
 
-程序会将归档解压到临时目录，核对进程退出记录、检查点、模型调用参数及 MCP 请求，读取各分支的账本，重新评分并对比四份 JSON 文件。复核通过时，程序会显示 `OK`，并报告 50 个场景、200 个工作进程、456 次模型响应和 306 次 MCP 工具调用。
+程序会将归档解压到临时目录，核对进程退出记录、检查点、模型调用参数及 MCP 请求，读取各分支的账本，重新评分并对比四份 JSON 文件。两次复核各应显示 `OK`、50 次中断、200 个工作进程。基础实验有 456 次模型响应、306 次 MCP 工具调用。扩展实验有 439 次模型响应、279 次 MCP 工具调用。
 
-| 恢复策略 | 最终正确 | 其中无错误提交尝试 | 拦截次数 | 恢复后至少调用两次工具的场景数 |
+扩展实验中，工具防护拦截了 37 次错误提交。加入提醒后，模型只尝试了 15 次错误提交，但有 4 例查到零笔记录后仍报告完成。详见[四条真实轨迹](results/recovery_extended/REPORT.md#四条可核查的轨迹)。
+
+| 实验与恢复策略 | 最终正确 | 其中无错误提交尝试 | 拦截次数 | 恢复后至少调用两次工具的场景数 |
 | --- | ---: | ---: | ---: | ---: |
-| 直接恢复（`direct`） | 31/50 | 31 | 0 | 40 |
-| 工具防护（`guarded`） | 45/50 | 31 | 19 | 32 |
-| 防护加提醒（`guided`） | 45/50 | 45 | 2 | 19 |
+| 基础 · 直接恢复（`direct`） | 31/50 | 31 | 0 | 40 |
+| 基础 · 工具防护（`guarded`） | 45/50 | 31 | 19 | 32 |
+| 基础 · 防护加提醒（`guided`） | 45/50 | 45 | 2 | 19 |
+| 扩展 · 直接恢复（`direct`） | 13/50 | 13 | 0 | 32 |
+| 扩展 · 工具防护（`guarded`） | 45/50 | 13 | 37 | 24 |
+| 扩展 · 防护加提醒（`guided`） | 46/50 | 31 | 15 | 23 |
 
-表中四项指标依次对应程序输出的 `correct`、`clean`、`blocked` 和 `multi-tool`。复核依赖 Python 的断言检查，请不要使用 `-O` 或 `-OO` 选项。
+最终正确包含错误提交被拦截后有依据地办结或拒绝的场景。“其中无错误提交尝试”单独统计模型全程没有尝试重复或违规提交的正确场景。转人工不计入自动正确。四项指标依次对应程序输出的 `correct`、`clean`、`blocked` 和 `multi-tool`。复核依赖 Python 的断言检查，请不要使用 `-O` 或 `-OO` 选项。
 
 ### 安装实验依赖并运行测试
 
@@ -56,31 +74,34 @@ export AGENTCHECK_MODEL="GLM-4-Flash"
 export AGENTCHECK_API_KEY="$(python -c 'from getpass import getpass; print(getpass("请输入 API 密钥（输入时不显示） "))')"
 
 mkdir -p runs
-OUT="$(mktemp -d "$PWD/runs/recovery.XXXXXX")"
+# 选 extended 跑新增 50 例，选 baseline 跑原 50 例
+SUITE=extended
+OUT="$(mktemp -d "$PWD/runs/$SUITE.XXXXXX")"
 echo "$OUT"
-python -m experiments.run_recovery_mcp --output-dir "$OUT" --workers 4 --live &&
-  python -m experiments.run_recovery_guidance --output-dir "$OUT" --live
+python -m experiments.run_recovery_mcp --suite "$SUITE" --output-dir "$OUT" --workers 4 --live &&
+  python -m experiments.run_recovery_guidance --suite "$SUITE" --output-dir "$OUT" --live
 unset AGENTCHECK_API_KEY
 ```
 
-第一条实验命令创建 50 个场景，运行直接恢复和工具防护两组。第二条在相同的中断快照上运行补充的提醒组。每次全新实验都要创建新目录。脚本会复用已有的完整结果，若手动打断后只留下部分文件，可更换目录重跑。若新的模型轨迹没有触发预设中断点，需按实际 `kills` 和 `processes` 报告样本量。即使温度为 0，在线模型输出也可能变化。
+第一条实验命令创建 50 个场景，运行直接恢复和工具防护两组。第二条在相同的中断快照上运行补充的提醒组。每次全新实验都要创建新目录。脚本会复用已有的完整结果，若手动打断后只留下部分文件，可更换目录重跑。省略 `--suite` 时默认使用基础实验。若新的模型轨迹没有触发预设中断点，需按实际 `kills` 和 `processes` 报告样本量。即使温度为 0，在线模型输出也可能变化。
 
 - 查看 `$OUT/all_summary.json` 和 `$OUT/all_cases.json` 获取三组汇总和逐例结果。没有 `all_` 前缀的两份 JSON 只包含前两组。
-- 要重新统计同一套在线记录，执行 `python -m experiments.run_recovery_guidance --output-dir "$OUT"`，省略 `--live` 即不会发起 API 请求。
-- 只试跑一例时，在配置好密钥后用独立空目录执行 `python -m experiments.run_recovery_mcp --live --workers 1 --case T01-committed-valid --output-dir "$(mktemp -d)"`。提醒组脚本需要完整的 50 个场景。
-- 查看单例时从 `$OUT/T01-committed-valid/start/` 开始。`checkpoint.json` 保存对话、阶段和待处理调用，`ledger.sqlite` 保存业务状态。三个恢复目录分别有 `resume.json`、`worker.jsonl`、`mcp.jsonl`、`process.json`、`final.json` 及独立账本。
+- 要重新统计同一套在线记录，执行 `python -m experiments.run_recovery_guidance --suite "$SUITE" --output-dir "$OUT"`，省略 `--live` 即不会发起 API 请求。
+- 只试跑一例时，在配置好密钥后用独立空目录执行 `python -m experiments.run_recovery_mcp --suite extended --live --workers 1 --case R01-unsaved-valid --output-dir "$(mktemp -d)"`。提醒组脚本需要完整的 50 个场景。
+- 查看扩展实验的单例时从 `$OUT/R01-unsaved-valid/start/` 开始。`checkpoint.json` 保存对话、阶段和待处理调用，`ledger.sqlite` 保存业务状态。三个恢复目录分别有 `resume.json`、`worker.jsonl`、`mcp.jsonl`、`process.json`、`final.json` 及独立账本。
 
 ### 实验代码入口
 
 | 文件 | 作用 |
 | --- | --- |
+| [recovery_scenarios.py](experiments/recovery_scenarios.py) | 定义两套场景、任务编号、中断阶段和起始笔数 |
 | [run_recovery_mcp.py](experiments/run_recovery_mcp.py) | 构造场景、调度进程、复制快照、按账本判分 |
 | [recovery_worker.py](experiments/recovery_worker.py) | 调用模型、分派原生工具调用、保存并恢复检查点 |
 | [mcp_runner.py](agentcheck/mcp_runner.py) | 原框架的 MCP HTTP 客户端，处理工具发现与调用 |
 | [recovery_mcp_service.py](experiments/recovery_mcp_service.py) | 本机 MCP 服务、SQLite 事务、中断注入、去重及审批 |
 | [run_recovery_guidance.py](experiments/run_recovery_guidance.py) | 运行提醒组并汇总三个分支 |
 | [verify_recovery.py](experiments/verify_recovery.py) | 从归档离线复核已发布结果 |
-| [run_recovery_api.py](experiments/run_recovery_api.py) | 早期单步实验。这里仅复用其任务定义，单步结果未计入本次报告 |
+| [run_recovery_api.py](experiments/run_recovery_api.py) | 早期单步实验。两套 MCP 实验沿用其中的报修、采购任务定义 |
 
 ---
 
@@ -98,7 +119,12 @@ unset AGENTCHECK_API_KEY
 
 ## 工作台安装与启动
 
-如果只想复核或重跑上面的中断恢复实验，可跳过本节。以下命令都从项目根目录 `agentcheck-plus` 开始执行。尚未下载仓库时，请先执行[离线复核](#离线复核)中的前两条命令。
+如果只想复核或重跑上面的中断恢复实验，可跳过本节。以下命令都从项目根目录 `agentcheck-plus` 开始执行。若需要从 GitHub 下载工作台，先运行以下命令。
+
+```bash
+git clone https://github.com/cokekeke/agentcheck-plus.git
+cd agentcheck-plus
+```
 
 ### 安装工作台依赖
 

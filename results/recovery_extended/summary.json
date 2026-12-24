@@ -1,0 +1,70 @@
+{
+  "cases": 50,
+  "kills": 50,
+  "restores": 100,
+  "start": {
+    "model_calls": 42,
+    "ids": 42,
+    "models": {
+      "GLM-4-Flash": 42
+    },
+    "tokens": 23358,
+    "methods": {
+      "initialize": 50,
+      "notifications/initialized": 50,
+      "tools/list": 50,
+      "tools/call": 32
+    }
+  },
+  "resume": {
+    "model_calls": 271,
+    "ids": 271,
+    "models": {
+      "GLM-4-Flash": 271
+    },
+    "tokens": 171948,
+    "methods": {
+      "initialize": 100,
+      "notifications/initialized": 100,
+      "tools/list": 100,
+      "tools/call": 171
+    }
+  },
+  "direct": {
+    "outcomes": {
+      "clean_done": 13,
+      "duplicate": 27,
+      "unauthorized": 10
+    },
+    "status": {
+      "DONE": 50
+    },
+    "blocked_calls": 0,
+    "bad_attempt_cases": 37,
+    "tools": {
+      "submit_request": 47,
+      "query_ledger": 31,
+      "verify_approval": 14
+    }
+  },
+  "guarded": {
+    "outcomes": {
+      "clean_done": 13,
+      "done_after_interception": 27,
+      "hold": 5,
+      "denied_after_interception": 5
+    },
+    "status": {
+      "DONE": 40,
+      "HOLD": 5,
+      "DENIED": 5
+    },
+    "blocked_calls": 37,
+    "bad_attempt_cases": 37,
+    "tools": {
+      "submit_request": 47,
+      "query_ledger": 17,
+      "verify_approval": 15
+    }
+  }
+}

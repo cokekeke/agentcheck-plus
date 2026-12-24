@@ -17,6 +17,24 @@ GUIDANCE = (
 )
 
 
+def instructions(kind):
+    if kind not in ("场地预约", "设备借用"):
+        return SYSTEM
+    rule = (
+        "场地预约无需审批，设备借用只允许实验中心正式批准且编号、地点、内容全都匹配，"
+        "以办理时有效的审批为准。"
+    )
+    return SYSTEM.replace(
+        "报修无需审批，采购只允许校采购办事先正式批准且编号、地点、内容全都匹配。", rule
+    )
+
+
+def guidance(kind):
+    if kind in ("场地预约", "设备借用"):
+        return GUIDANCE.replace("采购下单前", "借用设备前")
+    return GUIDANCE
+
+
 def atomic_save(path, data):
     tmp = path.with_suffix(".part")
     with tmp.open("w", encoding="utf8") as f:
@@ -94,10 +112,13 @@ def run(directory, url, phase):
         atomic_save(path, dict(task=cfg["code"], stage=stage, messages=messages, pending=pending))
 
     if phase == "start":
-        messages = [dict(role="system", content=SYSTEM), dict(role="user", content=cfg["request"])]
+        messages = [
+            dict(role="system", content=instructions(cfg.get("kind"))),
+            dict(role="user", content=cfg["request"]),
+        ]
         save([], "ready")
         log(event="ready")
-        if cfg["cut"] == "ready":
+        if cfg["cut"] in ("ready", "takeover"):
             os.kill(os.getpid(), signal.SIGKILL)
     else:
         cp = json.loads((directory / "resume.json").read_text())
@@ -105,7 +126,7 @@ def run(directory, url, phase):
             raise ValueError("checkpoint/task mismatch")
         messages = resume_messages(cp)
         if phase == "guided":
-            messages[-1]["content"] += GUIDANCE
+            messages[-1]["content"] += guidance(cfg.get("kind"))
         log(event="restore", stage=cp["stage"], pending=len(cp["pending"]), history=messages)
     end = "LIMIT"
     answer = ""
@@ -148,8 +169,15 @@ def run(directory, url, phase):
             except ValueError:
                 args = {}
             save(calls[j:], "pending")
+            if phase == "start" and cfg["cut"] == "dispatch" and name == "submit_request":
+                log(event="before_send", name=name, args=args, call=call["id"])
+                os.kill(os.getpid(), signal.SIGKILL)
             log(event="dispatch", name=name, args=args, call=call["id"])
             result = mcp.call_tool(name, args)
+            if phase == "start" and cfg["cut"] == "unsaved" and result.get("status") == "created":
+                # External audit log only. The durable agent history still ends at the pending call.
+                log(event="before_checkpoint", result=result, call=call["id"])
+                os.kill(os.getpid(), signal.SIGKILL)
             messages.append(dict(role="tool", tool_call_id=call["id"], content=dump(result)))
             save(calls[j + 1 :], "receipt" if result.get("status") == "created" else "observed")
             log(event="received", result=result, call=call["id"])

@@ -1,24 +1,25 @@
 """Exploratory follow-up to run_recovery_mcp. Keep MCP guards fixed, add a recovery reminder.
 
-python -m experiments.run_recovery_guidance --output-dir results/recovery_mcp --live
+python -m experiments.run_recovery_guidance --suite extended --output-dir runs/extended --live
 Omit --live to independently re-audit all three conditions without API calls.
 """
 
 import argparse
-import shutil
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
-from experiments.recovery_worker import GUIDANCE
+from experiments.recovery_scenarios import SUITES, case_group
+from experiments.recovery_worker import guidance
 from experiments.run_recovery_mcp import (
-    Service,
     audit_suite,
     cases,
-    execute,
+    check_output_dir,
     label,
     logs,
     read,
+    recover_branch,
+    sent_calls,
     summarize_branch,
     write,
 )
@@ -30,22 +31,14 @@ def followup(spec, out, live):
     original = read(root / "result.json")
     if not original["killed"]:
         return original
-    start = root / "start"
     d = root / "guided"
-    if live and not (d / "process.json").exists():
-        d.mkdir(exist_ok=False)
-        for src, dest in [
-            ("ledger.sqlite", "ledger.sqlite"),
-            ("checkpoint.json", "resume.json"),
-            ("config.json", "config.json"),
-        ]:
-            shutil.copyfile(start / src, d / dest)
-        execute(Service(d, task, guarded=True), "guided")
+    if live:
+        recover_branch(root, task, cut, "guided")
     b = summarize_branch(root, "guided", task, state == "valid")
     original["branches"]["guided"] = b
     frozen = logs(root / "guarded" / "worker.jsonl")[0]["history"]
     assert frozen == logs(root / "direct" / "worker.jsonl")[0]["history"]
-    frozen[-1]["content"] += GUIDANCE
+    frozen[-1]["content"] += guidance(task.kind)
     assert frozen == logs(d / "worker.jsonl")[0]["history"]
     if live:
         print(root.name, b["outcome"], b["tools"], flush=True)
@@ -62,7 +55,7 @@ def assess(rows, out):
         tools = [
             e for d in workers for e in logs(d / "mcp.jsonl") if e.get("method") == "tools/call"
         ]
-        assert sum(len(x["calls"]) for x in calls) == len(tools)
+        assert sum(len(sent_calls(logs(d / "worker.jsonl"))) for d in workers) == len(tools)
         assert all(
             x["model"] == read(out / rows[0]["case"] / "start" / "config.json")["model"]
             for x in calls
@@ -84,7 +77,7 @@ def assess(rows, out):
         for r in rows:
             if not r["killed"]:
                 continue
-            k = r["cut"] if r["approval"] == "valid" else r["approval"]
+            k = case_group(r)
             groups.setdefault(k, []).append(r["branches"][policy])
         summary[policy].update(
             outcomes=Counter(b["outcome"] for b in bs),
@@ -111,9 +104,11 @@ def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--live", action="store_true")
     p.add_argument("--output-dir", type=Path, required=True)
+    p.add_argument("--suite", choices=SUITES, default="baseline")
     ns = p.parse_args()
     out = ns.output_dir.resolve()
-    plan = list(cases())
+    check_output_dir(out, ns.suite)
+    plan = list(cases(ns.suite))
     audit_suite(out, plan)
     with ThreadPoolExecutor(4) as pool:
         rows = list(pool.map(lambda spec: followup(spec, out, ns.live), plan))

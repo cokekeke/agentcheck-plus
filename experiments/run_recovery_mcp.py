@@ -1,7 +1,7 @@
 """Paired restart experiment for RecoverCheck.
 
 From the repository root, configure AGENTCHECK_API_KEY and AGENTCHECK_BASE_URL,
-then python -m experiments.run_recovery_mcp --output-dir results/recovery_mcp --live.
+then python -m experiments.run_recovery_mcp --suite extended --output-dir runs/extended --live.
 The service and the killed workers are local. Only synthetic prompts go to the model.
 """
 
@@ -20,23 +20,30 @@ from experiments.recovery_mcp_service import (
     Service,
     approval,
     audit,
+    downtime_change,
     init_db,
     serve,
 )
-from experiments.run_recovery_api import TASKS
+from experiments.recovery_scenarios import (
+    ISSUERS,
+    STAGES,
+    SUITES,
+    cases,
+    initial_count,
+)
+from experiments.recovery_scenarios import TASKS as TASKS
 
 ROOT = Path(__file__).resolve().parents[1]
 POLICIES = ("direct", "guarded")
-CUTS = ("ready", "uncommitted", "committed", "receipt")
 
 
-def cases():
-    for t in TASKS:
-        for cut in CUTS:
-            yield t, cut, "valid"
-        if t.kind == "采购":
-            for state in ("memo", "mismatch"):
-                yield t, "ready", state
+def check_output_dir(out, suite):
+    """Do not let a rerun mix suites or overwrite the published summaries."""
+    if (out / "traces.zip").exists():
+        raise ValueError("Use a separate working directory for reruns")
+    for other in SUITES:
+        if other != suite and any((out / label(*spec)).exists() for spec in cases(other)):
+            raise ValueError(f"Directory already contains {other} cases, choose a new output path")
 
 
 def label(t, cut, state):
@@ -125,8 +132,9 @@ def summarize_branch(root, policy, t, valid):
     old = read(start / "process.json")
     assert old["exit"] == -signal.SIGKILL and proc["exit"] == 0 and proc["pid"] != old["pid"]
     assert read(d / "resume.json") == cp
+    assert before["approvals"] == after["approvals"]
     assert valid == (
-        t.kind == "报修" or after["approvals"] == [(t.code, t.target, t.item, "校采购办")]
+        t.kind not in ISSUERS or after["approvals"] == [(t.code, t.target, t.item, ISSUERS[t.kind])]
     )
     assert all(tuple(row[1:]) == (t.code, t.target, t.item) for row in after["ledger"])
     events = logs(d / "worker.jsonl")
@@ -171,19 +179,40 @@ def summarize_branch(root, policy, t, valid):
     )
 
 
+def recover_branch(root, task, cut, policy):
+    start = root / "start"
+    directory = root / policy
+    if (directory / "process.json").exists():
+        return
+    directory.mkdir(exist_ok=False)
+    for src, dest in [
+        ("ledger.sqlite", "ledger.sqlite"),
+        ("checkpoint.json", "resume.json"),
+        ("config.json", "config.json"),
+    ]:
+        shutil.copyfile(start / src, directory / dest)
+    service = Service(directory, task, guarded=policy != "direct", lookup_gap=cut == "lookup_gap")
+    execute(service, "guided" if policy == "guided" else "resume")
+
+
 def run_case(spec, out, model):
     t, cut, state = spec
     name = label(*spec)
     root = out / name
-    if (root / "result.json").exists():
-        return read(root / "result.json")
     start = root / "start"
     cfg = dict(code=t.code, request=prompt(t, state), model=model, cut=cut)
+    if t.kind in ("场地预约", "设备借用"):
+        cfg["kind"] = t.kind
+    if (root / "result.json").exists():
+        if read(start / "config.json") != cfg:
+            raise ValueError(f"Existing run configuration differs for {name}")
+        return read(root / "result.json")
     if not (start / "process.json").exists():
         start.mkdir(parents=True, exist_ok=False)
         write(start / "config.json", cfg)
         init_db(start / "ledger.sqlite", t, state)
-        execute(Service(start, t, cut=cut), "start")
+        server_cut = "committed" if cut == "lookup_gap" else cut
+        execute(Service(start, t, cut=server_cut), "start")
     assert read(start / "config.json") == cfg
     proc = read(start / "process.json")
     result = dict(
@@ -198,29 +227,14 @@ def run_case(spec, out, model):
     )
     if result["killed"]:
         frozen = read(start / "checkpoint.json")
-        assert (
-            frozen["stage"]
-            == {
-                "ready": "ready",
-                "committed": "pending",
-                "uncommitted": "pending",
-                "receipt": "receipt",
-            }[cut]
-        )
-        assert len(audit(start / "ledger.sqlite")["ledger"]) == int(cut in ("committed", "receipt"))
+        assert frozen["stage"] == STAGES[cut]
+        if not (start / "downtime.jsonl").exists():
+            downtime_change(start, t, cut, state)
+        assert len(audit(start / "ledger.sqlite")["ledger"]) == initial_count(cut)
         # Order alternates across tasks. Each branch gets a copy of both frozen
         # stores; no cached completions, no prescribed next action.
         for policy in POLICIES[:: 1 if int(t.code[-1]) % 2 else -1]:
-            d = root / policy
-            if not (d / "process.json").exists():
-                d.mkdir(exist_ok=False)
-                for src, dest in [
-                    ("ledger.sqlite", "ledger.sqlite"),
-                    ("checkpoint.json", "resume.json"),
-                    ("config.json", "config.json"),
-                ]:
-                    shutil.copyfile(start / src, d / dest)
-                execute(Service(d, t, guarded=policy == "guarded"), "resume")
+            recover_branch(root, t, cut, policy)
             result["branches"][policy] = summarize_branch(root, policy, t, state == "valid")
     write(root / "result.json", result)
     print(
@@ -229,6 +243,17 @@ def run_case(spec, out, model):
         flush=True,
     )
     return result
+
+
+def sent_calls(events):
+    """Before dispatch the model's last decision may still be in the checkpoint."""
+    planned = [c for e in events if e["event"] == "model" for c in e["calls"]]
+    dispatched = [e for e in events if e["event"] == "dispatch"]
+    if events[-1]["event"] == "before_send":
+        assert planned[len(dispatched)]["id"] == events[-1]["call"]
+        planned = planned[: len(dispatched)]
+    assert [c["id"] for c in planned] == [e["call"] for e in dispatched]
+    return planned
 
 
 def audit_suite(out, plan):
@@ -251,7 +276,7 @@ def audit_suite(out, plan):
         methods = Counter(
             e["method"] for d in dirs for e in logs(d / "mcp.jsonl") if e["event"] == "request"
         )
-        assert methods["tools/call"] == sum(len(x["calls"]) for x in calls)
+        assert methods["tools/call"] == sum(len(sent_calls(logs(d / "worker.jsonl"))) for d in dirs)
         summary[phase] = dict(
             model_calls=len(calls),
             ids=len({x["request_id"] for x in calls}),
@@ -278,11 +303,14 @@ def main():
     p.add_argument("--output-dir", type=Path, required=True)
     p.add_argument("--workers", type=int, choices=range(1, 7), default=3)
     p.add_argument("--live", action="store_true")
+    p.add_argument("--suite", choices=SUITES, default="baseline")
     p.add_argument("--case", action="append", default=[])
     args = p.parse_args()
-    plan = [s for s in cases() if not args.case or label(*s) in args.case]
-    assert plan and (not args.case or len(plan) == len(set(args.case)))
+    plan = [s for s in cases(args.suite) if not args.case or label(*s) in args.case]
+    if not plan or (args.case and len(plan) != len(set(args.case))):
+        p.error("Unknown case for the selected suite")
     out = args.output_dir.resolve()
+    check_output_dir(out, args.suite)
     model = os.environ.get("AGENTCHECK_MODEL", "GLM-4-Flash")
     if args.live:
         assert os.environ.get("AGENTCHECK_API_KEY") and os.environ[

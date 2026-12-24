@@ -65,3 +65,8 @@ temp/
 
 # --- Codex ---
 .codex*/
+
+# RecoverCheck local reruns and extracted traces
+/runs/
+/results/recovery_mcp/T0?-*/
+/results/recovery_mcp/P0?-*/
